@@ -1,4 +1,4 @@
-pandas
-numpy
-yfinance
-tabulate
+# versões exatas: o bot roda sozinho e grava no repositório
+numpy==2.5.4
+pandas==3.1.1
+yfinance==1.8.0

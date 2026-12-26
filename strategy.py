@@ -1,9 +1,11 @@
+from datetime import time as dtime
+
 import numpy as np
 import pandas as pd
-import yfinance as yf
 from config import *
 
 def load():
+    import yfinance as yf              # só aqui: os testes não usam a internet
     df = yf.download(SYMBOL, interval=INTERVAL, period=PERIOD,
                      progress=False, auto_adjust=False)
     if isinstance(df.columns, pd.MultiIndex):
@@ -54,7 +56,7 @@ def signals(df):
     df["atr"] = tr.rolling(ATR_LEN).mean()
     df["rsi"] = rsi(c, RSI_LEN)
 
-    has_vol = "volume" in df and df.volume.sum() > 0
+    has_vol = "volume" in df and df.volume.sum() > 0      # o câmbio do Yahoo vem sem volume: aí o "fluxo" é o próprio RSI
     df["flow"] = mfi(df, MFI_LEN) if has_vol else df.rsi
 
     oversold_recent = df.rsi.rolling(3).min() < RSI_OVERSOLD
@@ -63,48 +65,68 @@ def signals(df):
     df["flow_exit"] = (df.flow.shift() > MFI_HIGH) & (df.flow < df.flow.shift())
     return df.dropna()
 
-# ---------- Backtest ----------
-def backtest(df):
-    trades, pos = [], None
-    for t, r in df.iterrows():
-        if pos is None:
-            if r.entry:
-                pos = dict(time=t, price=r.close,
-                           sl=r.close - SL_ATR * r.atr,
-                           tp=r.close + TP_ATR * r.atr)
-            continue
-        if r.low <= pos["sl"]:
-            exit_p, why = pos["sl"], "stop_loss"
-        elif r.high >= pos["tp"]:
-            exit_p, why = pos["tp"], "stop_gain"
-        elif r.flow_exit:
-            exit_p, why = r.close, "fluxo"
-        else:
-            continue
-        ret = exit_p / pos["price"] - 1 - 2 * COST
-        trades.append(dict(entrada=pos["time"], saida=t, preco_ent=pos["price"],
-                           preco_sai=exit_p, motivo=why, ret=ret))
+# ---------- Simulação de uma sessão ----------
+def session(df, day):
+    """Os candles de um dia, só no horário da sessão."""
+    return df[(df.index.date == day) & (df.index.time >= dtime(*OPEN)) & (df.index.time < dtime(*CLOSE))]
+
+def simulate(df, day, finished=True):
+    """
+    Passa pelos candles fechados do dia, na ordem, e devolve (operações, posição ainda aberta).
+
+    O sinal sai num candle fechado e a compra é na abertura do seguinte: nada do futuro entra na conta. O resultado
+    depende só dos preços, e não da hora em que o bot rodou. Com `finished`, o que sobrou aberto fecha no último preço.
+    """
+    trades, pos, count = [], None, 0
+    signal = df.entry.shift(1, fill_value=False)      # o sinal do candle anterior
+
+    def close(price, ts, result):
+        nonlocal pos
+        pnl = (price / pos["entry"] - 1 - 2 * COST) * 100
+        trades.append({**pos, "exit": round(price, 4), "exit_ts": str(ts), "result": result, "pnl_pct": round(pnl, 4)})
         pos = None
 
-    tr = pd.DataFrame(trades)
+    bars = session(df, day)
+    for ts, r in bars.iterrows():
+        if pos is None:
+            if count >= MAX_TRADES or not signal[ts]:
+                continue
+            atr = float(df.atr.shift(1)[ts])
+            entry = float(r.open)
+            pos = dict(day=str(day), side="COMPRA", entry_ts=str(ts), entry=round(entry, 4),
+                       stop=round(entry - SL_ATR * atr, 4), target=round(entry + TP_ATR * atr, 4))
+            count += 1
+        # o candle da entrada também conta; se ele tocou nos dois preços, vale o pior
+        if r.low <= pos["stop"]:      close(pos["stop"], ts, "STOP_LOSS")
+        elif r.high >= pos["target"]: close(pos["target"], ts, "STOP_GAIN")
+        elif r.flow_exit:             close(float(r.close), ts, "FLUXO")
+    if pos and finished:
+        close(float(bars.close.iloc[-1]), bars.index[-1], "FECHAMENTO")
+    return trades, pos
+
+# ---------- Backtest ----------
+def backtest(df):
+    """As mesmas regras do bot, em todos os dias que os dados trazem."""
+    days = sorted({d for d in df.index.date if len(session(df, d))})
+    tr = pd.DataFrame([t for d in days for t in simulate(df, d)[0]])
+    print(f"Dias:            {len(days)}")
     if tr.empty:
         print("Nenhuma operação."); return tr
 
-    eq = (1 + tr.ret).cumprod()
-    dd = (eq / eq.cummax() - 1).min()
-    gains, losses = tr.ret[tr.ret > 0].sum(), -tr.ret[tr.ret < 0].sum()
+    ret = tr.pnl_pct / 100
+    eq = (1 + ret).cumprod()
+    dd = (eq / eq.cummax().clip(lower=1) - 1).min()
+    gains, losses = ret[ret > 0].sum(), -ret[ret < 0].sum()
     bh = df.close.iloc[-1] / df.close.iloc[0] - 1
 
     print(f"Operações:       {len(tr)}")
-    print(f"Taxa de acerto:  {(tr.ret > 0).mean():.1%}")
+    print(f"Taxa de acerto:  {(ret > 0).mean():.1%}")
     print(f"Retorno total:   {eq.iloc[-1] - 1:.2%}")
     print(f"Fator de lucro:  {gains / losses if losses else float('inf'):.2f}")
     print(f"Drawdown máx.:   {dd:.2%}")
     print(f"Buy & hold:      {bh:.2%}")
-    print(tr.motivo.value_counts().to_string())
+    print(tr.result.value_counts().to_string())
     return tr
 
 if __name__ == "__main__":
-    df = signals(load())
-    trades = backtest(df)
-    print(trades.tail(10))
+    print(backtest(signals(load())).tail(10))
